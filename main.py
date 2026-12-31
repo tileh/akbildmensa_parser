@@ -33,7 +33,7 @@ NON_VEG_PRICE = 7.5
 WOCHENTELLER_PRICE = 9.0
 
 class InvalidMenuDateError(ValueError):
-    """Raised when the parsed menu start date is not a Monday."""
+    """Raised when the menu has no usable dates."""
 
 class Parser:
     def generate_feed(self, fetch_date: date) -> str:
@@ -44,6 +44,17 @@ class Parser:
 
         menuplan = soup.find(lambda tag: self._get_menuplan_tag(tag))
 
+        monday_tag = menuplan.find_next_sibling(
+            lambda tag: tag.name == "p" and re.match(
+                rf"{german_weekdays[0]}\b", tag.get_text(" ", strip=True)
+            )
+        )
+        if monday_tag is None:
+            start, end = self._holiday_range(menuplan)
+            for offset in range((end - start).days + 1):
+                feed.setDayClosed(start + timedelta(days=offset))
+            return feed.toXMLFeed()
+
         monday_date = self._calculate_week_start_date(fetch_date, menuplan)
 
         try:
@@ -52,29 +63,29 @@ class Parser:
             wochenteller = None
             log.warning(f"Could not parse Wochenteller: {e}")
 
-        monday_tag = menuplan.find_next_sibling(
-            lambda tag: tag.name == "p" and german_weekdays[0] in tag.get_text()
-        )
         weekday_contents = self._split_menu_per_weekday(monday_tag)
 
         for i, weekday_content in weekday_contents.items():
-            current_day_menu = None
-            try:
-                current_day_menu = self._find_menu_in_current_weekday_content(
-                    weekday_content=weekday_content
-                )
-            except (AttributeError, ValueError) as e:
-                log.warning(f"Could not find menu in weekday_content: {e}")
-
             current_date = monday_date + timedelta(days=i)
             current_date_str = current_date.strftime("%Y-%m-%d")
 
-            # skip day if e.g. closed
-            if current_day_menu is None:
-                log.warning(f"menu is None for {current_date_str}")
+            try:
+                menu = self._find_menu_in_current_weekday_content(weekday_content)
+                meals = menu.find_all("li")
+            except (AttributeError, ValueError):
+                meals = []
+
+            # A closure notice can also be the only item in the menu list.
+            if len(meals) <= 1 and any(
+                self._is_closure_notice(tag) for tag in (meals or weekday_content)
+            ):
+                feed.setDayClosed(current_date_str)
+                continue
+            if not meals:
+                log.warning(f"Could not find menu for {current_date_str}")
                 continue
 
-            for meal in current_day_menu.find_all("li"):
+            for meal in meals:
                 name, category, allergenes = self._parse_mealname(meal.get_text())
 
                 price = NON_VEG_PRICE if category == NON_VEGETERIAN else VEG_PRICE
@@ -138,6 +149,32 @@ class Parser:
         meal = wochenteller_tag.find_next_sibling().find("li")
         return meal
 
+    @staticmethod
+    def _is_closure_notice(tag: Tag) -> bool:
+        words = re.findall(r"\w+", tag.get_text(" ").casefold())
+        return "geschlossen" in words and "nicht" not in words
+
+    @staticmethod
+    def _holiday_range(menuplan: Tag) -> tuple[date, date]:
+        # On holidays a notice can replace the week, e.g. "Von 24.12.-10.1.2027
+        # sind wir im Weihnachtsurlaub". Only the end carries a year.
+        for tag in menuplan.find_next_siblings():
+            if tag.name == "h2":
+                break
+            match = re.search(
+                r"\bvon\s+(\d{1,2})\.(\d{1,2})\.\s*[-–]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})"
+                r"\s+sind\s+wir\s+im\s+\w*urlaub\b",
+                tag.get_text(" ", strip=True),
+                re.IGNORECASE,
+            )
+            if match:
+                day, month, end_day, end_month, year = map(int, match.groups())
+                start = date(year - 1 if month > end_month else year, month, day)
+                end = date(year, end_month, end_day)
+                if start <= end:
+                    return start, end
+        raise InvalidMenuDateError("No Monday heading or explicit holiday dates")
+
     def _find_menu_in_current_weekday_content(self, weekday_content: list[Tag]) -> Tag:
         for content in weekday_content:
             ul = content if content.name == "ul" else content.find("ul")
@@ -183,31 +220,18 @@ class Parser:
         return meal, category, allergenes
 
     def _split_menu_per_weekday(self, tag: Tag) -> dict[int, list[Tag]]:
-        result = {}
-        all_siblings = tag.find_next_siblings()
-        current_tags = []
-        weekday_index = 0
-        num_weekdays = len(german_weekdays)
-
-        for sibling in all_siblings:
-            sibling_text = sibling.get_text(strip=True)
-
-            # Check if the next weekday appears in the sibling
-            if (
-                weekday_index + 1 < num_weekdays
-                and german_weekdays[weekday_index + 1] in sibling_text
-            ):
-                # Store accumulated tags for current weekday
-                result[weekday_index] = current_tags
-                current_tags = []
-                weekday_index += 1
-            else:
-                current_tags.append(sibling)
-
-        # Add the remaining tags to friday
-        if current_tags:
-            result[weekday_index] = current_tags
-
+        # A heading can be the only closure notice, and some days may be absent.
+        result = {0: [tag]}
+        current_day = 0
+        weekdays = {name: i for i, name in german_weekdays.items()}
+        for sibling in tag.find_next_siblings():
+            if sibling.name == "h2":
+                break  # Do not attach notices from the next section to the last day.
+            if sibling.name not in ("ul", "ol"):
+                heading = re.match(r"\w+", sibling.get_text(" ", strip=True))
+                if heading and heading[0] in weekdays:
+                    current_day = weekdays[heading[0]]
+            result.setdefault(current_day, []).append(sibling)
         return result
 
     def _get_menuplan_tag(self, currentTag: Tag) -> Tag:
